@@ -1,0 +1,12 @@
+# 새 GitHub 저장소를 만들고 업로드하는 명령어
+# 예시 저장소명: seoul-bike-demand-analysis
+
+git init
+git add .
+git commit -m "Add Seoul public bike demand analysis project"
+git branch -M main
+git remote add origin https://github.com/allen8524/seoul-bike-demand-analysis.git
+git push -u origin main
+
+# 이미 원격 저장소가 연결되어 있으면 remote add 줄은 실행하지 마세요.
+# 기존 저장소에 추가하는 경우에는 해당 저장소 폴더 안에 이 프로젝트 폴더를 복사한 뒤 git add/commit/push 하세요.
