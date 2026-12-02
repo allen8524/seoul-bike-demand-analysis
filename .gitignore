@@ -16,3 +16,6 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.log
+
+# Re-run results (separate from the original analysis archive)
+/artifacts/

@@ -3,26 +3,29 @@
 
 library(dplyr)
 library(ggplot2)
-library(class)
+source("scripts/bike_forecast.R")
 
 set.seed(2026)
 
-# 실행 위치: 프로젝트 루트 기준
-raw_path <- "data/raw/hms_bike_hourly_202512.csv"
-processed_path <- "data/processed/hms_bike_hourly_final.csv"
-results_dir <- "results"
-figures_dir <- "figures"
-
-dir.create("data/processed", recursive = TRUE, showWarnings = FALSE)
-dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
-dir.create(figures_dir, recursive = TRUE, showWarnings = FALSE)
-
-if (!file.exists(raw_path)) {
-  stop("원본 데이터가 없습니다. data/raw/hms_bike_hourly_202512.csv 파일을 추가한 뒤 실행하세요.")
+raw_path <- Sys.getenv("BIKE_INPUT", "data/raw/hms_bike_hourly_202512.csv")
+sample_path <- "data/sample/hms_bike_hourly_202512_sample.csv"
+if (!file.exists(raw_path) && !nzchar(Sys.getenv("BIKE_INPUT"))) {
+  raw_path <- sample_path
 }
+if (!file.exists(raw_path)) stop("입력 CSV가 없습니다: ", raw_path)
+sample_mode <- identical(normalizePath(raw_path), normalizePath(sample_path))
+out_dir <- Sys.getenv("BIKE_OUTPUT_DIR", file.path("artifacts", if (sample_mode) "sample" else "full"))
+processed_path <- file.path(out_dir, "data", "hms_bike_hourly_final.csv")
+results_dir <- file.path(out_dir, "results")
+figures_dir <- file.path(out_dir, "figures")
 
-# 1. 데이터 전처리 ---------------------------------------------------------
-bike_hourly <- read.csv(raw_path, fileEncoding = "CP949")
+for (dir in c(dirname(processed_path), results_dir, figures_dir)) {
+  dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+}
+if (sample_mode) message("번들 샘플 모드: 전체 월을 대표하지 않습니다.")
+csv_encoding <- Sys.getenv("BIKE_INPUT_ENCODING", if (sample_mode) "UTF-8-BOM" else "CP949")
+bike_hourly <- read.csv(raw_path, fileEncoding = csv_encoding)
+if (ncol(bike_hourly) != 12L) stop("입력 CSV는 12개 열이 필요합니다.")
 
 colnames(bike_hourly) <- c(
   "rent_date", "rent_hour", "station_id", "station_name", "ticket_type",
@@ -30,7 +33,7 @@ colnames(bike_hourly) <- c(
   "distance_m", "use_time_min"
 )
 
-bike_final <- bike_hourly %>%
+bike_valid <- bike_hourly %>%
   select(-gender) %>%
   mutate(
     rent_date = as.Date(rent_date),
@@ -43,14 +46,22 @@ bike_final <- bike_hourly %>%
     carbon = suppressWarnings(as.numeric(gsub(",", "", carbon))),
     distance_m = suppressWarnings(as.numeric(gsub(",", "", distance_m))),
     use_time_min = suppressWarnings(as.numeric(gsub(",", "", use_time_min))),
-    weekday = weekdays(rent_date)
+    weekday = weekday_kr(rent_date),
+    weekend = as.POSIXlt(rent_date, tz = "UTC")$wday %in% c(0L, 6L)
   ) %>%
+  filter(!is.na(rent_date), !is.na(rent_hour), rent_hour %in% 0:23,
+         is.finite(use_count), use_count >= 0)
+if (!nrow(bike_valid)) stop("날짜, 시간과 이용건수가 유효한 행이 없습니다.")
+
+bike_final <- bike_valid %>%
   filter(
-    !is.na(use_count), !is.na(exercise), !is.na(carbon),
+    is.finite(exercise), is.finite(carbon), is.finite(distance_m), is.finite(use_time_min),
     !is.na(distance_m), !is.na(use_time_min),
     distance_m > 0, use_time_min > 0,
     distance_m <= 30000, use_time_min <= 240
   )
+
+if (!nrow(bike_final)) stop("이용 요약에 필요한 유효한 이동 기록이 없습니다.")
 
 avg_use_count <- mean(bike_final$use_count, na.rm = TRUE)
 
@@ -116,72 +127,50 @@ ticket_plot <- ggplot(ticket_summary, aes(x = reorder(ticket_type, -total_use), 
   theme_minimal()
 ggsave(file.path(figures_dir, "ticket_type_usage.png"), ticket_plot, width = 9, height = 5, dpi = 150)
 
-# 3. 다중선형회귀 ----------------------------------------------------------
-regression_data <- bike_final %>%
-  group_by(rent_date, rent_hour, weekday) %>%
-  summarise(
-    total_use = sum(use_count, na.rm = TRUE),
-    avg_distance = mean(distance_m, na.rm = TRUE),
-    avg_use_time = mean(use_time_min, na.rm = TRUE),
-    .groups = "drop"
-  ) %>%
-  mutate(
-    morning_peak = ifelse(rent_hour >= 7 & rent_hour <= 9, 1, 0),
-    evening_peak = ifelse(rent_hour >= 17 & rent_hour <= 19, 1, 0),
-    weekend = ifelse(weekday %in% c("토요일", "일요일"), 1, 0)
-  )
+# 3. 시간순 예측 검증
+hourly <- bike_valid %>%
+  group_by(rent_date, rent_hour) %>%
+  summarise(total_use = sum(use_count), .groups = "drop") %>%
+  arrange(rent_date, rent_hour)
+split <- prepare_forecast(hourly)
+file_names <- c("hms_regression_result.csv", "hms_logistic_result.csv",
+                "hms_knn_result.csv", "hms_forecast_metrics.csv")
+figure_names <- c("regression_actual_vs_predicted.png",
+                  "logistic_prediction_probability.png", "knn_prediction_probability.png")
+status_path <- file.path(results_dir, "forecast_status.txt")
+unlink(c(file.path(results_dir, file_names), file.path(figures_dir, figure_names)))
 
-regression_model <- lm(
-  total_use ~ rent_hour + morning_peak + evening_peak + weekend + avg_distance + avg_use_time,
-  data = regression_data
-)
+if (is.null(split)) {
+  message("예측 평가 생략: 날짜가 다른 관측과 충분한 시간 자료가 필요합니다.")
+  writeLines("SKIPPED: insufficient distinct days or hourly observations", status_path)
+} else {
+  evaluated <- run_forecasts(split)
+  write.csv(evaluated$metrics, file.path(results_dir, "hms_forecast_metrics.csv"), row.names = FALSE)
+  writeLines(c("EVALUATED: chronological holdout",
+               paste("Logistic:", if (is.null(evaluated$logistic)) "SKIPPED: one training class" else "EVALUATED"),
+               paste("KNN:", if (is.null(evaluated$knn)) "SKIPPED: no class or predictor variation" else "EVALUATED")),
+             status_path)
+  write.csv(evaluated$regression, file.path(results_dir, file_names[[1]]),
+            row.names = FALSE, fileEncoding = "CP949")
+  prediction_plot <- ggplot(evaluated$regression, aes(x = total_use, y = predicted_use)) +
+    geom_point(alpha = 0.5) +
+    geom_abline(intercept = 0, slope = 1, linetype = "dashed") +
+    labs(title = "평가 기간 실제 이용건수와 예측 이용건수", x = "실제 총 이용건수", y = "예측 총 이용건수") +
+    theme_minimal()
+  ggsave(file.path(figures_dir, figure_names[[1]]), prediction_plot, width = 7, height = 6, dpi = 150)
 
-regression_data$predicted_use <- predict(regression_model, newdata = regression_data)
-write.csv(regression_data, file.path(results_dir, "hms_regression_result.csv"), row.names = FALSE, fileEncoding = "CP949")
-
-prediction_plot <- ggplot(regression_data, aes(x = total_use, y = predicted_use)) +
-  geom_point(alpha = 0.5) +
-  geom_smooth(method = "lm", se = FALSE) +
-  labs(title = "실제 이용건수와 예측 이용건수 비교", x = "실제 총 이용건수", y = "예측 총 이용건수") +
-  theme_minimal()
-ggsave(file.path(figures_dir, "regression_actual_vs_predicted.png"), prediction_plot, width = 7, height = 6, dpi = 150)
-
-# 4. 로지스틱 회귀 ---------------------------------------------------------
-logistic_data <- regression_data %>%
-  select(rent_date, rent_hour, weekday, total_use, avg_distance, avg_use_time, morning_peak, evening_peak, weekend)
-
-high_standard <- quantile(logistic_data$total_use, 0.75, na.rm = TRUE)
-
-logistic_data <- logistic_data %>%
-  mutate(
-    demand_level = ifelse(total_use >= high_standard, "high", "low"),
-    demand_binary = ifelse(demand_level == "high", 1, 0),
-    row_id = row_number()
-  )
-
-train_data <- logistic_data %>%
-  group_by(demand_level) %>%
-  sample_frac(0.7) %>%
-  ungroup()
-
-test_data <- logistic_data %>%
-  filter(!(row_id %in% train_data$row_id))
-
-logistic_model <- glm(
-  demand_binary ~ rent_hour + morning_peak + evening_peak + weekend + avg_distance + avg_use_time,
-  data = train_data,
-  family = binomial
-)
-
-test_data$predicted_prob <- predict(logistic_model, newdata = test_data, type = "response")
-test_data$predicted_class <- ifelse(test_data$predicted_prob >= 0.5, "high", "low")
-write.csv(test_data, file.path(results_dir, "hms_logistic_result.csv"), row.names = FALSE, fileEncoding = "CP949")
-
-logistic_plot <- ggplot(test_data, aes(x = total_use, y = predicted_prob)) +
-  geom_point(alpha = 0.6) +
-  labs(title = "로지스틱 회귀분석: 총 이용건수와 고수요 예측 확률", x = "총 이용건수", y = "고수요 예측 확률") +
-  theme_minimal()
-ggsave(file.path(figures_dir, "logistic_prediction_probability.png"), logistic_plot, width = 8, height = 5, dpi = 150)
+  save_classification <- function(result, csv_name, figure_name, title) {
+    if (is.null(result)) return(invisible(NULL))
+    write.csv(result, file.path(results_dir, csv_name), row.names = FALSE, fileEncoding = "CP949")
+    figure <- ggplot(result, aes(x = total_use, y = predicted_prob)) +
+      geom_point(alpha = 0.6) +
+      labs(title = title, x = "실제 총 이용건수", y = "고수요 예측 확률") +
+      theme_minimal()
+    ggsave(file.path(figures_dir, figure_name), figure, width = 8, height = 5, dpi = 150)
+  }
+  save_classification(evaluated$logistic, file_names[[2]], figure_names[[2]], "로지스틱 회귀 평가")
+  save_classification(evaluated$knn, file_names[[3]], figure_names[[3]], "KNN 평가")
+}
 
 # 5. K-means 군집분석 ------------------------------------------------------
 station_summary <- bike_final %>%
@@ -192,7 +181,7 @@ station_summary <- bike_final %>%
     avg_use_time = mean(use_time_min, na.rm = TRUE),
     morning_use = sum(use_count[rent_hour >= 7 & rent_hour <= 9], na.rm = TRUE),
     evening_use = sum(use_count[rent_hour >= 17 & rent_hour <= 19], na.rm = TRUE),
-    weekend_use = sum(use_count[weekday %in% c("토요일", "일요일")], na.rm = TRUE),
+    weekend_use = sum(use_count[weekend], na.rm = TRUE),
     .groups = "drop"
   ) %>%
   mutate(
@@ -210,74 +199,50 @@ station_summary <- bike_final %>%
 cluster_data <- station_summary %>%
   select(log_total_use, avg_distance, avg_use_time, morning_ratio, evening_ratio, weekend_ratio)
 
-cluster_scaled <- scale(cluster_data)
-kmeans_model <- kmeans(cluster_scaled, centers = 3, nstart = 25)
+cluster_vars <- vapply(cluster_data, function(x) length(unique(x)) > 1L, logical(1))
+unique_stations <- nrow(unique(cluster_data[cluster_vars]))
+cluster_files <- c("hms_kmeans_station_cluster.csv", "hms_kmeans_cluster_summary.csv")
+cluster_figures <- c("kmeans_station_cluster.png", "kmeans_cluster_avg_usage.png")
+unlink(c(file.path(results_dir, cluster_files), file.path(figures_dir, cluster_figures)))
+if (sample_mode || nrow(cluster_data) < 4L || !any(cluster_vars) || unique_stations < 3L) {
+  message("군집 평가 생략: 전체 기간의 서로 다른 대여소 기록이 필요합니다.")
+  writeLines("SKIPPED: sample run or insufficient distinct stations",
+             file.path(results_dir, "cluster_status.txt"))
+} else {
+  writeLines("EVALUATED: descriptive station clusters", file.path(results_dir, "cluster_status.txt"))
+  cluster_scaled <- scale(cluster_data[cluster_vars])
+  kmeans_model <- kmeans(cluster_scaled, centers = 3, nstart = 25)
 
-station_cluster <- station_summary %>%
-  mutate(cluster = as.factor(kmeans_model$cluster))
+  station_cluster <- station_summary %>%
+    mutate(cluster = as.factor(kmeans_model$cluster))
 
-cluster_summary <- station_cluster %>%
-  group_by(cluster) %>%
-  summarise(
-    station_count = n(),
-    avg_total_use = mean(total_use, na.rm = TRUE),
-    avg_distance = mean(avg_distance, na.rm = TRUE),
-    avg_use_time = mean(avg_use_time, na.rm = TRUE),
-    avg_morning_ratio = mean(morning_ratio, na.rm = TRUE),
-    avg_evening_ratio = mean(evening_ratio, na.rm = TRUE),
-    avg_weekend_ratio = mean(weekend_ratio, na.rm = TRUE),
-    .groups = "drop"
-  )
+  cluster_summary <- station_cluster %>%
+    group_by(cluster) %>%
+    summarise(
+      station_count = n(),
+      avg_total_use = mean(total_use, na.rm = TRUE),
+      avg_distance = mean(avg_distance, na.rm = TRUE),
+      avg_use_time = mean(avg_use_time, na.rm = TRUE),
+      avg_morning_ratio = mean(morning_ratio, na.rm = TRUE),
+      avg_evening_ratio = mean(evening_ratio, na.rm = TRUE),
+      avg_weekend_ratio = mean(weekend_ratio, na.rm = TRUE),
+      .groups = "drop"
+    )
 
-write.csv(station_cluster, file.path(results_dir, "hms_kmeans_station_cluster.csv"), row.names = FALSE, fileEncoding = "CP949")
-write.csv(cluster_summary, file.path(results_dir, "hms_kmeans_cluster_summary.csv"), row.names = FALSE, fileEncoding = "CP949")
+  write.csv(station_cluster, file.path(results_dir, "hms_kmeans_station_cluster.csv"), row.names = FALSE, fileEncoding = "CP949")
+  write.csv(cluster_summary, file.path(results_dir, "hms_kmeans_cluster_summary.csv"), row.names = FALSE, fileEncoding = "CP949")
 
-cluster_plot <- ggplot(station_cluster, aes(x = avg_distance, y = avg_use_time, size = total_use, shape = cluster)) +
-  geom_point(alpha = 0.6) +
-  labs(title = "대여소별 K-means 군집분석 결과", x = "평균 이동거리(m)", y = "평균 이용시간(분)", size = "총 이용건수", shape = "군집") +
-  theme_minimal()
-ggsave(file.path(figures_dir, "kmeans_station_cluster.png"), cluster_plot, width = 8, height = 6, dpi = 150)
+  cluster_plot <- ggplot(station_cluster, aes(x = avg_distance, y = avg_use_time, size = total_use, shape = cluster)) +
+    geom_point(alpha = 0.6) +
+    labs(title = "대여소별 K-means 군집분석 결과", x = "평균 이동거리(m)", y = "평균 이용시간(분)", size = "총 이용건수", shape = "군집") +
+    theme_minimal()
+  ggsave(file.path(figures_dir, "kmeans_station_cluster.png"), cluster_plot, width = 8, height = 6, dpi = 150)
 
-cluster_bar_plot <- ggplot(cluster_summary, aes(x = cluster, y = avg_total_use)) +
-  geom_col() +
-  labs(title = "군집별 평균 이용건수", x = "군집", y = "평균 이용건수") +
-  theme_minimal()
-ggsave(file.path(figures_dir, "kmeans_cluster_avg_usage.png"), cluster_bar_plot, width = 7, height = 5, dpi = 150)
+  cluster_bar_plot <- ggplot(cluster_summary, aes(x = cluster, y = avg_total_use)) +
+    geom_col() +
+    labs(title = "군집별 평균 이용건수", x = "군집", y = "평균 이용건수") +
+    theme_minimal()
+  ggsave(file.path(figures_dir, "kmeans_cluster_avg_usage.png"), cluster_bar_plot, width = 7, height = 5, dpi = 150)
+}
 
-# 6. KNN 분류 --------------------------------------------------------------
-knn_data <- logistic_data %>%
-  mutate(demand_level = as.factor(demand_level))
-
-train_data <- knn_data %>%
-  group_by(demand_level) %>%
-  sample_frac(0.7) %>%
-  ungroup()
-
-test_data <- knn_data %>%
-  filter(!(row_id %in% train_data$row_id))
-
-knn_features <- c("rent_hour", "morning_peak", "evening_peak", "weekend", "avg_distance", "avg_use_time")
-
-train_x <- train_data %>% select(all_of(knn_features))
-test_x <- test_data %>% select(all_of(knn_features))
-train_y <- train_data$demand_level
-test_y <- test_data$demand_level
-
-train_scaled <- scale(train_x)
-test_scaled <- scale(test_x, center = attr(train_scaled, "scaled:center"), scale = attr(train_scaled, "scaled:scale"))
-
-k_value <- 23
-knn_pred <- knn(train = train_scaled, test = test_scaled, cl = train_y, k = k_value, prob = TRUE)
-
-test_data$predicted_class <- knn_pred
-knn_prob <- attr(knn_pred, "prob")
-test_data$predicted_prob <- ifelse(test_data$predicted_class == "high", knn_prob, 1 - knn_prob)
-write.csv(test_data, file.path(results_dir, "hms_knn_result.csv"), row.names = FALSE, fileEncoding = "CP949")
-
-knn_result_plot <- ggplot(test_data, aes(x = total_use, y = predicted_prob)) +
-  geom_point(alpha = 0.6) +
-  labs(title = "KNN 분류분석: 총 이용건수와 고수요 예측 확률", x = "총 이용건수", y = "고수요 예측 확률") +
-  theme_minimal()
-ggsave(file.path(figures_dir, "knn_prediction_probability.png"), knn_result_plot, width = 8, height = 5, dpi = 150)
-
-print("분석이 완료되었습니다. results/와 figures/ 폴더를 확인하세요.")
+message("분석 결과: ", out_dir)
